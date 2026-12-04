@@ -6,6 +6,17 @@ import { useAuth } from '../hooks/useAuth'
 
 const ease = [0.22, 1, 0.36, 1] as const
 
+// Celular/tablet (toque) ou "reduzir movimento": desliga os efeitos pesados
+// (bolhas desfocadas animadas, grade em movimento, vidro desfocado). No
+// iPhone, principalmente no app da Tela de Início, esses efeitos somados ao
+// teclado e ao Face ID estouravam a memória de vídeo e o iOS recarregava a
+// página sem parar.
+const telaLeve = typeof window !== 'undefined' && window.matchMedia(
+  '(hover: none), (pointer: coarse), (prefers-reduced-motion: reduce)'
+).matches
+
+const LIMITE_LOGIN_MS = 20000
+
 export default function Login() {
   const [email, setEmail]   = useState('')
   const [senha, setSenha]   = useState('')
@@ -15,15 +26,45 @@ export default function Login() {
   const { signIn } = useAuth()
   const navigate   = useNavigate()
   const rootRef    = useRef<HTMLDivElement>(null)
+  const enviandoRef = useRef(false)
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
+    // O preenchimento automático do iPhone (Face ID / Chaves) às vezes dispara
+    // o envio duas vezes seguidas: ignora o segundo enquanto o primeiro roda.
+    if (enviandoRef.current) return
+    enviandoRef.current = true
+
+    // E nem sempre avisa o React que preencheu os campos: lê direto do
+    // formulário e usa o estado só como reserva.
+    const dados = new FormData(e.currentTarget)
+    const emailFinal = String(dados.get('email') ?? email).trim()
+    const senhaFinal = String(dados.get('password') ?? senha)
+    if (emailFinal !== email) setEmail(emailFinal)
+    if (senhaFinal !== senha) setSenha(senhaFinal)
+
     setErro(''); setLoading(true)
-    const { error } = await signIn(email, senha)
-    if (error) {
-      setErro(error.message === 'Invalid login credentials' ? 'E-mail ou senha incorretos.' : error.message)
-    } else {
-      navigate('/dashboard')
+    try {
+      // Se o app voltar do segundo plano no meio do login (ex.: depois do
+      // Face ID), a resposta pode não chegar: em vez de ficar "Entrando…"
+      // para sempre, desiste depois de 20 s e deixa tentar de novo.
+      const resultado = await Promise.race([
+        signIn(emailFinal, senhaFinal),
+        new Promise<never>((_, rejeitar) =>
+          setTimeout(() => rejeitar(new Error('tempo')), LIMITE_LOGIN_MS)),
+      ])
+      if (resultado.error) {
+        setErro(resultado.error.message === 'Invalid login credentials'
+          ? 'E-mail ou senha incorretos.'
+          : resultado.error.message)
+      } else {
+        navigate('/dashboard', { replace: true })
+        return
+      }
+    } catch {
+      setErro('Não foi possível entrar agora. Verifique a internet e tente de novo.')
+    } finally {
+      enviandoRef.current = false
     }
     setLoading(false)
   }
@@ -38,23 +79,30 @@ export default function Login() {
   }
 
   return (
-    <div ref={rootRef} className="login-root" onMouseMove={handleMouse}>
+    <div
+      ref={rootRef}
+      className={telaLeve ? 'login-root login-leve' : 'login-root'}
+      onMouseMove={telaLeve ? undefined : handleMouse}
+    >
       <ScopedStyles />
 
       {/* ─── Camadas de fundo ─────────────────────────── */}
       <div className="login-grid" />
-      <div className="login-spotlight" />
-
-      <motion.div
-        className="login-orb login-orb-1"
-        animate={{ x: [0, 60, -20, 0], y: [0, -40, 30, 0] }}
-        transition={{ duration: 18, repeat: Infinity, ease: 'easeInOut' }}
-      />
-      <motion.div
-        className="login-orb login-orb-2"
-        animate={{ x: [0, -50, 30, 0], y: [0, 40, -20, 0] }}
-        transition={{ duration: 22, repeat: Infinity, ease: 'easeInOut' }}
-      />
+      {!telaLeve && (
+        <>
+          <div className="login-spotlight" />
+          <motion.div
+            className="login-orb login-orb-1"
+            animate={{ x: [0, 60, -20, 0], y: [0, -40, 30, 0] }}
+            transition={{ duration: 18, repeat: Infinity, ease: 'easeInOut' }}
+          />
+          <motion.div
+            className="login-orb login-orb-2"
+            animate={{ x: [0, -50, 30, 0], y: [0, 40, -20, 0] }}
+            transition={{ duration: 22, repeat: Infinity, ease: 'easeInOut' }}
+          />
+        </>
+      )}
 
       <div className="login-vignette" />
 
@@ -95,12 +143,18 @@ export default function Login() {
                 <label className="label">E-mail</label>
                 <input
                   className="login-input"
+                  id="email"
+                  name="email"
                   type="email"
+                  inputMode="email"
                   placeholder="seu@email.com"
                   value={email}
                   onChange={e => setEmail(e.target.value)}
                   required
-                  autoComplete="email"
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                 />
               </div>
 
@@ -109,6 +163,8 @@ export default function Login() {
                 <div style={{ position: 'relative' }}>
                   <input
                     className="login-input"
+                    id="password"
+                    name="password"
                     type={showSenha ? 'text' : 'password'}
                     placeholder="••••••••"
                     value={senha}
@@ -316,7 +372,8 @@ function ScopedStyles() {
         border-radius: 10px;
         color: #fff;
         font-family: 'DM Sans', sans-serif;
-        font-size: 14px;
+        /* 16px: abaixo disso o iPhone dá zoom ao focar o campo */
+        font-size: 16px;
         min-height: 46px;
         outline: none;
         transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
@@ -390,6 +447,24 @@ function ScopedStyles() {
       @media (prefers-reduced-motion: reduce) {
         .login-grid, .login-orb, .login-card-glow,
         .login-btn-shimmer, .login-logo-ring, .login-dot { animation: none !important; }
+      }
+
+      /* Versão leve para celular/tablet: mesmo visual, sem os efeitos que
+         pesam na placa de vídeo (ver telaLeve no topo do arquivo). */
+      .login-leve {
+        min-height: 100vh;
+        min-height: 100dvh;
+      }
+      .login-leve .login-grid {
+        inset: 0;
+        animation: none;
+      }
+      .login-leve .login-card-glow,
+      .login-leve .login-btn-shimmer { display: none; }
+      .login-leve .login-card {
+        background: rgba(20,20,20,0.94);
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
       }
     `}</style>
   )
